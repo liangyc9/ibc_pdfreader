@@ -1,0 +1,88 @@
+name: IBCloud Phase 1
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/phase1.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      PDFCRAFT_REQUIRE_WINRES: '1'
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/pdfcraft
+          ref: 1955e5635f37405e001a086eb00f06762d3296a7
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+          persist-credentials: false
+      - name: Prepare release resources and source
+        shell: pwsh
+        run: |
+          git archive -o source.zip HEAD
+          Invoke-WebRequest 'https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-windows-x64-portable.zip' -OutFile official.zip
+          if ((Get-FileHash official.zip).Hash -ne '8ff837be2c27953da6e22eea943915e491352eb0c7e70440850d88712ab17f4d') { throw 'Resource checksum failed' }
+          Expand-Archive official.zip -DestinationPath assets
+          New-Item -ItemType Directory portable
+          Get-ChildItem assets/*/* -File | Where-Object Extension -ne '.exe' | Copy-Item -Destination portable
+          Copy-Item assets/*/models -Destination portable -Recurse
+          if (Get-ChildItem portable -Filter *.exe) { throw 'Unexpected prebuilt binary' }
+          rustup update stable
+      - name: Compile both binaries from source
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo +stable build --locked --release --target x86_64-pc-windows-msvc -p pdfcraft -p pdfcraft-cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/x86_64-pc-windows-msvc/release/pdfcraft*.exe portable/
+          Get-FileHash portable/*.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Phase1-x64-unsigned
+          path: |
+            portable/
+            source.zip
+          if-no-files-found: error
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pymupdf==1.26.5
+      - name: Traditional Chinese rendering and extraction
+        shell: python
+        run: |
+          import pathlib, subprocess, pymupdf as pdf
+          out = pathlib.Path("evidence")
+          out.mkdir()
+          doc = pdf.open()
+          page = doc.new_page(width=480, height=160)
+          phrase = "臺灣繁體中文測試"
+          page.insert_text((24,45),"IBCloud   12345",fontsize=16)
+          page.insert_text((24,100),phrase,fontname="china-t",fontsize=22)
+          doc.save("evidence/sample.pdf")
+          cli = ["portable/pdfcraft-cli.exe"]
+          subprocess.run(cli+["render","evidence/sample.pdf","--page","1","--dpi","72","--out","evidence/result.png"],check=True)
+          result = subprocess.check_output(cli+["text","evidence/sample.pdf"]).decode("utf8")
+          (out/"text.txt").write_text(result,encoding="utf8")
+          assert phrase in "".join(result.split()) and "12345" in result, result
+          pix = pdf.Pixmap("evidence/result.png")
+          for i in range(len(phrase)):
+              assert any(min(pix.pixel(x,y)[:3]) < 170 for x in range(26+i*22,44+i*22) for y in range(78,105)), i
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Chinese-test-evidence
+          path: evidence/
+      - name: Engine tests
+        if: success() || failure()
+        run: cargo +stable test --locked -p pdfcraft-engine --lib
+
